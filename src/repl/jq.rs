@@ -60,6 +60,12 @@ static FORBIDDEN: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// Standard-library definitions and natives that read the environment, write
+/// to stderr or the log, or stop the process. They are left out of the compiled
+/// language, so a query naming them fails to compile.
+const PROCESS_DEFS: &[&str] = &["stderr", "debug", "halt", "halt_error"];
+const PROCESS_FUNS: &[&str] = &["env", "halt", "debug_empty", "stderr_empty"];
+
 /// String literals without interpolation, `.field` accesses and `key:` object
 /// keys: names inside these are data, not builtin calls.
 static DATA_NAMES: LazyLock<Regex> = LazyLock::new(|| {
@@ -122,10 +128,10 @@ fn evaluate(
     cancel: &AtomicBool,
 ) -> Result<(Vec<String>, usize), ReplError> {
     let defs = jaq_core::defs()
-        .chain(jaq_std::defs())
+        .chain(jaq_std::defs().filter(|def| !PROCESS_DEFS.contains(&def.name)))
         .chain(jaq_json::defs());
     let funs = jaq_core::funs()
-        .chain(jaq_std::funs())
+        .chain(jaq_std::funs().filter(|(name, ..)| !PROCESS_FUNS.contains(name)))
         .chain(jaq_json::funs());
     let arena = Arena::default();
     let modules = Loader::new(defs)
