@@ -242,6 +242,8 @@ struct TagEnds<'a> {
     html: &'a str,
     /// Positions from which no further `"`, `'` or `>` occurs.
     absent_from: [usize; 3],
+    /// `(start, delimiter)`: the first `>` or quote at or after `start`.
+    first_delimiter: (usize, usize),
     walk_ends: HashMap<usize, WalkEnd>,
 }
 
@@ -250,6 +252,7 @@ impl<'a> TagEnds<'a> {
         Self {
             html,
             absent_from: [html.len(); 3],
+            first_delimiter: (html.len(), html.len()),
             walk_ends: HashMap::new(),
         }
     }
@@ -287,7 +290,14 @@ impl<'a> TagEnds<'a> {
     /// first raw `>` so one malformed tag can't swallow the rest of the document.
     fn find_tag_end(&mut self, from: usize) -> Option<usize> {
         let bytes = self.html.as_bytes();
-        let mut j = self.next_delimiter(from + 1);
+        let (start, delimiter) = self.first_delimiter;
+        let mut j = if (start..=delimiter).contains(&(from + 1)) {
+            delimiter
+        } else {
+            let delimiter = self.next_delimiter(from + 1);
+            self.first_delimiter = (from + 1, delimiter);
+            delimiter
+        };
         let mut quotes = Vec::new();
         let end = loop {
             if j >= bytes.len() {
