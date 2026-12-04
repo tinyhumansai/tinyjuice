@@ -546,6 +546,17 @@ fn markdown_conversion_is_linear_in_quoted_tags_inside_a_dropped_body() {
     ));
 }
 
+#[test]
+fn markdown_conversion_is_linear_in_open_tags_without_a_terminator_inside_a_dropped_body() {
+    let html = format!("<script>{}", "<script ".repeat(TWO_MIB / 8));
+    assert!(finishes_within(
+        std::time::Duration::from_secs(10),
+        move || {
+            html_to_markdown(&html);
+        }
+    ));
+}
+
 const MALFORMED: &[&str] = &[
     "<a href=\"x>y</a> after",
     "<p title='a\"b'>one</p><p title=\"c'd\">two</p>",
