@@ -501,3 +501,131 @@ fn html_extract_transform_skips_non_html_input() {
     assert_eq!(transform.estimate_bloat(&input), 0.0);
     assert!(transform.apply(&input, &store).is_none());
 }
+
+fn finishes_within(limit: std::time::Duration, f: impl FnOnce() + Send + 'static) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        f();
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(limit).is_ok()
+}
+
+const TWO_MIB: usize = 2 * 1024 * 1024;
+
+#[test]
+fn text_conversion_is_linear_in_open_close_markers_inside_a_dropped_body() {
+    let html = format!("<script>{}", "</".repeat(TWO_MIB / 2));
+    assert!(finishes_within(
+        std::time::Duration::from_secs(10),
+        move || {
+            html_to_text(&html);
+        }
+    ));
+}
+
+#[test]
+fn markdown_conversion_is_linear_in_open_markers_inside_a_dropped_body() {
+    let html = format!("<script>{}", "<".repeat(TWO_MIB));
+    assert!(finishes_within(
+        std::time::Duration::from_secs(10),
+        move || {
+            html_to_markdown(&html);
+        }
+    ));
+}
+
+#[test]
+fn markdown_conversion_is_linear_in_quoted_tags_inside_a_dropped_body() {
+    let html = format!("<script>{}", "<script \"".repeat(TWO_MIB / 9));
+    assert!(finishes_within(
+        std::time::Duration::from_secs(10),
+        move || {
+            html_to_markdown(&html);
+        }
+    ));
+}
+
+const MALFORMED: &[&str] = &[
+    "<a href=\"x>y</a> after",
+    "<p title='a\"b'>one</p><p title=\"c'd\">two</p>",
+    "<script>if (a < b) { x = '</scr' + 'ipt>'; }</script>tail",
+    "<script>\"<script x=\">\" y</script>after",
+    "<style>a > b { c: '\"' }</ style>kept</style>end",
+    "<template><template>in</template>still</template>out",
+    "<svg><svg/>inner</svg>outer",
+    "pre<b \"q>mid<i>'</i>post",
+    "<div a='1' b=\"2\" c='3>text</div>x",
+    "<script>< /script>< / script></SCRIPT>visible",
+    "<noscript>\"<noscript>'</noscript>\"</noscript>z",
+    "<a href='u'>link<a href=\"v>w</a>",
+    "<script>'unterminated</script> rest",
+    "x<y>z</y><z a=\">\"",
+];
+
+#[test]
+fn malformed_markup_converts_to_known_output() {
+    let expected: &[(&str, &str)] = &[
+        ("y after", "[y](x) after"),
+        ("\none\ntwo\n", "one\ntwo"),
+        ("tail", "tail"),
+        ("after", ""),
+        ("end", "end"),
+        ("in still out", "out"),
+        ("outer", "outer"),
+        ("premid'post", "pre**mid*'*post"),
+        ("\ntext\nx", "text\nx"),
+        ("visible", "< / script> visible"),
+        ("\" z", "z"),
+        ("linkw", "link[w](v)"),
+        (" rest", "rest"),
+        ("x z ", "x z"),
+    ];
+    assert_eq!(MALFORMED.len(), expected.len());
+    for (html, (text, markdown)) in MALFORMED.iter().zip(expected) {
+        assert_eq!(html_to_text(html), *text, "{html}");
+        assert_eq!(html_to_markdown(html), *markdown, "{html}");
+    }
+}
+
+fn plain_tag_end(html: &str, from: usize) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let mut j = from + 1;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'>' => return Some(j - from),
+            quote @ (b'"' | b'\'') => match bytes[j + 1..].iter().position(|&b| b == quote) {
+                Some(close) => j += close + 2,
+                None => return html[from..].find('>'),
+            },
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+#[test]
+fn tag_ends_match_a_plain_walk_on_generated_markup() {
+    const ALPHABET: &[u8] = b"<>\"' a/";
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as usize
+    };
+    for _ in 0..5_000 {
+        let len = next() % 40;
+        let html: String = (0..len)
+            .map(|_| ALPHABET[next() % ALPHABET.len()] as char)
+            .collect();
+        let mut tags = TagEnds::new(&html);
+        for (from, _) in html.match_indices('<') {
+            assert_eq!(
+                tags.find_tag_end(from),
+                plain_tag_end(&html, from),
+                "{html:?} at {from}"
+            );
+        }
+    }
+}

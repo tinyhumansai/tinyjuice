@@ -7,6 +7,8 @@
 //! handful of common HTML entities. Lossy — the router offloads the original
 //! HTML to CCR so the exact markup is recoverable.
 
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 
 use super::Compressor;
@@ -124,6 +126,7 @@ pub fn compress(content: &str) -> Option<CompressOutput> {
 /// boundaries, and decodes common entities.
 pub fn html_to_text(html: &str) -> String {
     let bytes = html.as_bytes();
+    let mut tags = TagEnds::new(html);
     let mut out = String::with_capacity(html.len() / 2);
     let mut i = 0usize;
     let mut skip_until: Option<&'static str> = None;
@@ -143,14 +146,12 @@ pub fn html_to_text(html: &str) -> String {
                 // consume up to the next `>` (that could swallow the real
                 // close tag and drop the rest of the document).
                 if html[i + 1..].starts_with('/')
-                    && let Some(rel_end) = html[i..].find('>')
+                    && parse_tag_name(&html[i + 1..]).0 == skip_tag
+                    && let Some(end) = tags.find_byte(i, b'>')
                 {
-                    let (name, is_close) = parse_tag_name(&html[i + 1..i + rel_end]);
-                    if is_close && name == skip_tag {
-                        skip_until = None;
-                        i += rel_end + 1;
-                        continue;
-                    }
+                    skip_until = None;
+                    i = end + 1;
+                    continue;
                 }
                 i += 1;
                 continue;
@@ -172,7 +173,7 @@ pub fn html_to_text(html: &str) -> String {
             }
             // Find the end of this tag, skipping `>` inside quoted attribute
             // values (e.g. `media="(width >= 40rem)"`).
-            let Some(rel_end) = find_tag_end(html, i) else {
+            let Some(rel_end) = tags.find_tag_end(i) else {
                 break;
             };
             let tag_raw = &html[i + 1..i + rel_end];
@@ -227,29 +228,107 @@ pub fn html_to_text(html: &str) -> String {
     out
 }
 
-/// Find the offset (relative to `from`, which points at `<`) of the `>` that
-/// terminates the tag, skipping `>` inside single- or double-quoted attribute
-/// values. If a quote is left unterminated, falls back to the first raw `>`
-/// so one malformed tag can't swallow the rest of the document.
-fn find_tag_end(html: &str, from: usize) -> Option<usize> {
-    let bytes = html.as_bytes();
-    let mut j = from + 1;
-    while j < bytes.len() {
-        match bytes[j] {
-            b'>' => return Some(j - from),
-            quote @ (b'"' | b'\'') => match bytes[j + 1..].iter().position(|&b| b == quote) {
-                Some(close) => j += close + 2,
-                None => return html[from..].find('>'),
-            },
-            _ => j += 1,
+/// How a tag walk that reaches an unquoted quote at a given position ends.
+#[derive(Clone, Copy)]
+enum WalkEnd {
+    Gt(usize),
+    Unterminated,
+    Eof,
+}
+
+/// Finds tag ends in one document, remembering what earlier searches learned
+/// so a pathological page is not rescanned once per `<`.
+struct TagEnds<'a> {
+    html: &'a str,
+    /// Positions from which no further `"`, `'` or `>` occurs.
+    absent_from: [usize; 3],
+    /// `(start, delimiter)`: the first `>` or quote at or after `start`.
+    first_delimiter: (usize, usize),
+    walk_ends: HashMap<usize, WalkEnd>,
+}
+
+impl<'a> TagEnds<'a> {
+    fn new(html: &'a str) -> Self {
+        Self {
+            html,
+            absent_from: [html.len(); 3],
+            first_delimiter: (html.len(), html.len()),
+            walk_ends: HashMap::new(),
         }
     }
-    None
+
+    /// Position of the first `byte` (`"`, `'` or `>`) at or after `from`.
+    fn find_byte(&mut self, from: usize, byte: u8) -> Option<usize> {
+        let slot = match byte {
+            b'"' => 0,
+            b'\'' => 1,
+            _ => 2,
+        };
+        let limit = self.absent_from[slot];
+        if from >= limit {
+            return None;
+        }
+        let found = self.html.as_bytes()[from..limit]
+            .iter()
+            .position(|&b| b == byte);
+        if found.is_none() {
+            self.absent_from[slot] = from;
+        }
+        found.map(|p| from + p)
+    }
+
+    fn next_delimiter(&self, from: usize) -> usize {
+        self.html.as_bytes()[from..]
+            .iter()
+            .position(|&b| matches!(b, b'>' | b'"' | b'\''))
+            .map_or(self.html.len(), |p| from + p)
+    }
+
+    /// Offset (relative to `from`, which points at `<`) of the `>` that
+    /// terminates the tag, skipping `>` inside single- or double-quoted
+    /// attribute values. If a quote is left unterminated, falls back to the
+    /// first raw `>` so one malformed tag can't swallow the rest of the document.
+    fn find_tag_end(&mut self, from: usize) -> Option<usize> {
+        let bytes = self.html.as_bytes();
+        let (start, delimiter) = self.first_delimiter;
+        let mut j = if (start..=delimiter).contains(&(from + 1)) {
+            delimiter
+        } else {
+            let delimiter = self.next_delimiter(from + 1);
+            self.first_delimiter = (from + 1, delimiter);
+            delimiter
+        };
+        let mut quotes = Vec::new();
+        let end = loop {
+            if j >= bytes.len() {
+                break WalkEnd::Eof;
+            }
+            if bytes[j] == b'>' {
+                break WalkEnd::Gt(j);
+            }
+            if let Some(&known) = self.walk_ends.get(&j) {
+                break known;
+            }
+            quotes.push(j);
+            match self.find_byte(j + 1, bytes[j]) {
+                Some(close) => j = self.next_delimiter(close + 1),
+                None => break WalkEnd::Unterminated,
+            }
+        };
+        for quote in quotes {
+            self.walk_ends.insert(quote, end);
+        }
+        match end {
+            WalkEnd::Gt(gt) => Some(gt - from),
+            WalkEnd::Unterminated => self.find_byte(from, b'>').map(|gt| gt - from),
+            WalkEnd::Eof => None,
+        }
+    }
 }
 
 /// Parse `<...>` inner text into `(lowercased name, is_closing)`.
 fn parse_tag_name(tag_raw: &str) -> (String, bool) {
-    let trimmed = tag_raw.trim();
+    let trimmed = tag_raw.trim_start();
     let (is_close, rest) = if let Some(r) = trimmed.strip_prefix('/') {
         (true, r)
     } else {
@@ -407,6 +486,7 @@ const MD_MAX_HREF_CHARS: usize = 300;
 /// reach the caller.
 pub fn html_to_markdown(html: &str) -> String {
     let bytes = html.as_bytes();
+    let mut tags = TagEnds::new(html);
     let mut out = String::with_capacity(html.len() / 4);
     let mut i = 0usize;
     let mut skip_until: Option<&'static str> = None;
@@ -438,22 +518,22 @@ pub fn html_to_markdown(html: &str) -> String {
             if let Some(skip_tag) = skip_until {
                 // Inside a dropped body only a tag matching the dropped name
                 // is markup; a lone `<` in inline JS or CSS is body text.
-                if let Some(rel_end) = find_tag_end(html, i) {
-                    let (name, is_close) = parse_tag_name(&html[i + 1..i + rel_end]);
-                    if name == skip_tag {
-                        let self_closing = html[i + 1..i + rel_end].trim_end().ends_with('/');
-                        if is_close {
-                            if skip_depth == 0 {
-                                skip_until = None;
-                            } else {
-                                skip_depth -= 1;
-                            }
-                        } else if !self_closing {
-                            skip_depth += 1;
+                let (name, is_close) = parse_tag_name(&html[i + 1..]);
+                if name == skip_tag
+                    && let Some(rel_end) = tags.find_tag_end(i)
+                {
+                    let self_closing = html[i + 1..i + rel_end].trim_end().ends_with('/');
+                    if is_close {
+                        if skip_depth == 0 {
+                            skip_until = None;
+                        } else {
+                            skip_depth -= 1;
                         }
-                        i += rel_end + 1;
-                        continue;
+                    } else if !self_closing {
+                        skip_depth += 1;
                     }
+                    i += rel_end + 1;
+                    continue;
                 }
                 i += 1;
                 continue;
@@ -489,7 +569,7 @@ pub fn html_to_markdown(html: &str) -> String {
                 i += 1;
                 continue;
             }
-            let Some(rel_end) = find_tag_end(html, i) else {
+            let Some(rel_end) = tags.find_tag_end(i) else {
                 break;
             };
             let tag_raw = &html[i + 1..i + rel_end];
