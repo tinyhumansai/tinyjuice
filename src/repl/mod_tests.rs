@@ -556,6 +556,24 @@ fn jq_allows_blocked_names_used_as_data() {
     }
 }
 
+#[cfg(feature = "jq")]
+#[test]
+fn jq_process_builtins_are_not_compiled() {
+    let _guard = JQ_TEST_LOCK.lock().unwrap();
+    for name in ["env", "halt", "halt_error", "debug", "stderr"] {
+        for q in [
+            format!(r#""\(1)" + ({name} | tostring) + "x""#),
+            format!(".[{name} :]"),
+        ] {
+            let result = run_on_text("{}", &find(&q, FindMode::Jq), &lim());
+            assert!(
+                matches!(&result, Err(ReplError::InvalidPattern(m)) if m.contains("unknown function")),
+                "{q}: {result:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn summarize_honors_the_requested_character_limit() {
     let op = |max: usize| ReplOp::Summarize {
